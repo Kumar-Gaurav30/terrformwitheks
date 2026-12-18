@@ -1,6 +1,12 @@
 # ------------------------------------------------ GitHub Actions -> AWS (OIDC) ---
 # No long-lived AWS keys in GitHub: the workflow assumes this role via OIDC.
 
+variable "github_oidc_subject" {
+  description = "Exact OIDC subject GitHub sends for pushes to main, e.g. repo:owner@123/name@456:ref:refs/heads/main. Leave empty to use repo:<github_repo>:ref:refs/heads/main."
+  type        = string
+  default     = ""
+}
+
 resource "aws_iam_openid_connect_provider" "github" {
   count = var.create_github_oidc_provider ? 1 : 0
 
@@ -28,11 +34,13 @@ data "aws_iam_policy_document" "github_trust" {
       values   = ["sts.amazonaws.com"]
     }
 
-    # Only the main branch can push images.
+    # Only the main branch can push images. GitHub's newer subject format includes
+    # numeric owner and repo IDs (repo:owner@123/name@456:ref:refs/heads/main). When
+    # github_oidc_subject is set it is used as-is; otherwise the classic format is used.
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/heads/main"]
+      values   = [var.github_oidc_subject != "" ? var.github_oidc_subject : "repo:${var.github_repo}:ref:refs/heads/main"]
     }
   }
 }
