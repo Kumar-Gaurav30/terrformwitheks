@@ -9,6 +9,13 @@ ARG GIT_SHA=dev
 ENV APP_VERSION=$GIT_SHA
 WORKDIR /app
 
+# Pick up patched Alpine packages, and drop npm/yarn/corepack: the runtime only
+# needs the node binary, and npm's bundled dependencies are a common source of
+# HIGH/CRITICAL scanner findings.
+RUN apk upgrade --no-cache \
+ && rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx \
+           /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-*
+
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json server.js ./
 COPY public ./public
