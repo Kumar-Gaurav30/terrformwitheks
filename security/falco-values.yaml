@@ -1,0 +1,22 @@
+# Helm values for the falcosecurity/falco chart (runtime monitoring).
+# Placeholders are filled in by scripts/bootstrap.sh from Terraform outputs.
+driver:
+  kind: modern_ebpf # no kernel module needed on EKS AL2023 nodes
+
+tty: true
+
+falco:
+  json_output: true
+
+falcosidekick:
+  enabled: true
+  serviceAccount:
+    create: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::067735416742:role/secure-demo-falcosidekick
+  config:
+    aws:
+      region: ap-south-1
+      sns:
+        topicarn: arn:aws:sns:ap-south-1:067735416742:secure-demo-falco-alerts
+        minimumpriority: warning

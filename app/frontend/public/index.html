@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Secure GitOps Demo</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Secure GitOps Demo</h1>
+      <p class="sub">Node frontend &rarr; Node backend &rarr; DocumentDB, on EKS</p>
+
+      <form id="add-form">
+        <input id="name" name="name" maxlength="100" placeholder="Add an item" required />
+        <button type="submit">Add</button>
+      </form>
+      <p id="status" role="status"></p>
+
+      <ul id="items"></ul>
+      <p class="version">backend version: <span id="version">…</span></p>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

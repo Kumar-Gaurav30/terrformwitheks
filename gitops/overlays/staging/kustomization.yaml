@@ -1,0 +1,39 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: staging
+
+resources:
+  - ../../base
+
+# The CI pipeline rewrites newTag with the git SHA. newName is filled in by
+# scripts/bootstrap.sh from the Terraform output.
+images:
+  - name: backend
+    newName: 067735416742.dkr.ecr.ap-south-1.amazonaws.com/secure-demo/backend
+    newTag: placeholder
+  - name: frontend
+    newName: 067735416742.dkr.ecr.ap-south-1.amazonaws.com/secure-demo/frontend
+    newTag: placeholder
+
+# Adds the hostname so ExternalDNS creates the Cloudflare record.
+patches:
+  - target:
+      kind: Ingress
+      name: app
+    patch: |-
+      - op: add
+        path: /spec/rules/0/host
+        value: staging.devopsninja.space
+
+replicas:
+  - name: backend
+    count: 1
+  - name: frontend
+    count: 1
+
+configMapGenerator:
+  - name: app-config
+    behavior: merge
+    literals:
+      - DB_NAME=appdb_staging

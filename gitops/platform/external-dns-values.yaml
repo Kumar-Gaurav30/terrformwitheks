@@ -1,0 +1,25 @@
+# Helm values for kubernetes-sigs/external-dns. Creates DNS records in Cloudflare
+# for every Ingress that has a host. Placeholders are filled in by scripts/bootstrap.sh.
+provider:
+  name: cloudflare
+
+env:
+  - name: CF_API_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: cloudflare-api-token
+        key: api-token
+
+sources:
+  - ingress
+
+domainFilters:
+  - devopsninja.space
+
+txtOwnerId: secure-demo
+policy: upsert-only # never deletes records; switch to sync if you want cleanup on delete
+
+# Records are created DNS-only (grey cloud), which is ExternalDNS's default for
+# Cloudflare. Proxying would put Cloudflare's bot/WAF checks in front of the DAST
+# scan and hide the ALB behind Cloudflare IPs. Do not add the cloudflare-proxied
+# annotation to the ingress unless you want that.

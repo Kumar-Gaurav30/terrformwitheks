@@ -1,0 +1,231 @@
+name: ci-cd
+
+# commit -> secret scan -> SAST + SCA + IaC -> build -> image scan -> push to ECR
+#        -> bump staging overlay (Argo CD syncs) -> DAST -> approval -> bump prod overlay
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "gitops/**" # bot commits that bump image tags must not re-trigger the pipeline
+      - "**.md"
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AWS_REGION: ap-south-1
+  PROJECT: secure-demo
+  GITLEAKS_VERSION: 8.24.2
+
+jobs:
+  # ------------------------------------------------------------ security ---
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scan full history, not just the latest commit
+      - name: Install gitleaks
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz gitleaks
+      - name: Scan for secrets (any finding fails the build)
+        run: ./gitleaks git --redact --exit-code 1 --verbose .
+
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Semgrep (ERROR severity fails the build)
+        run: |
+          pip install --quiet semgrep
+          semgrep scan app \
+            --config p/nodejs --config p/owasp-top-ten \
+            --severity ERROR --error --metrics=off
+
+  sca:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy dependency scan (HIGH/CRITICAL with a fix fails the build)
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: fs
+          scan-ref: app
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  iac:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Checkov (Terraform, Kubernetes manifests, Dockerfiles)
+        run: |
+          pip install --quiet checkov
+          checkov --config-file .checkov.yaml
+
+  # --------------------------------------------------------------- build ---
+  build:
+    needs: [secret-scan, sast, sca, iac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC to AWS
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (local only)
+        uses: docker/build-push-action@v6
+        with:
+          context: app/${{ matrix.service }}
+          load: true
+          push: false
+          tags: local/${{ matrix.service }}:${{ github.sha }}
+          build-args: GIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Trivy image scan (HIGH/CRITICAL with a fix fails the build)
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: local/${{ matrix.service }}:${{ github.sha }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Configure AWS credentials (OIDC)
+        if: github.event_name == 'push'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        if: github.event_name == 'push'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push to ECR (only after the scan passed)
+        if: github.event_name == 'push'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPO: ${{ env.PROJECT }}/${{ matrix.service }}
+        run: |
+          # Tags are immutable, so a re-run of the same commit must not try to overwrite.
+          if aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "Image $REPO:$GITHUB_SHA already exists, skipping push."
+            exit 0
+          fi
+          docker tag "local/${{ matrix.service }}:$GITHUB_SHA" "$REGISTRY/$REPO:$GITHUB_SHA"
+          docker push "$REGISTRY/$REPO:$GITHUB_SHA"
+
+  # ------------------------------------------------------------- staging ---
+  deploy-staging:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # commits the new image tag to the gitops overlay
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Bump image tags in the staging overlay
+        run: |
+          f=gitops/overlays/staging/kustomization.yaml
+          TAG="$GITHUB_SHA" yq -i '(.images[] | select(.name == "backend" or .name == "frontend")).newTag = strenv(TAG)' "$f"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$f"
+          git commit -m "deploy(staging): $GITHUB_SHA [skip ci]" || { echo "Nothing to commit"; exit 0; }
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 3
+          done
+          exit 1
+
+      - name: Wait for Argo CD to roll out this commit on staging
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          for i in $(seq 1 60); do
+            v=$(curl -fsS --max-time 5 "$STAGING_URL/api/version" 2>/dev/null | jq -r '.version' 2>/dev/null || true)
+            if [ "$v" = "$GITHUB_SHA" ]; then echo "Staging is serving $v"; exit 0; fi
+            echo "Waiting for staging (currently: ${v:-unreachable})..."
+            sleep 10
+          done
+          echo "Staging did not roll out $GITHUB_SHA within 10 minutes" >&2
+          exit 1
+
+  dast:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - name: OWASP ZAP baseline scan against staging
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          mkdir -p zap && chmod 777 zap
+          rc=0
+          docker run --rm -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t "$STAGING_URL" -r zap-report.html -J zap-report.json || rc=$?
+          # zap-baseline exit codes: 0 = clean, 1 = FAIL alerts, 2 = warnings only, 3 = error.
+          # Warnings are reported but do not block; FAIL alerts and errors do.
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then exit 0; fi
+          exit 1
+      - name: Upload ZAP report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: zap/
+
+  # ---------------------------------------------------------- production ---
+  promote-prod:
+    needs: dast
+    runs-on: ubuntu-latest
+    # Configure required reviewers on this environment in GitHub:
+    # Settings -> Environments -> production. That is the approval gate.
+    environment: production
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Bump image tags in the prod overlay
+        run: |
+          f=gitops/overlays/prod/kustomization.yaml
+          TAG="$GITHUB_SHA" yq -i '(.images[] | select(.name == "backend" or .name == "frontend")).newTag = strenv(TAG)' "$f"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$f"
+          git commit -m "deploy(prod): $GITHUB_SHA [skip ci]" || { echo "Nothing to commit"; exit 0; }
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 3
+          done
+          exit 1
