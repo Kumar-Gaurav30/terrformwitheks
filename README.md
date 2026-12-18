@@ -1,106 +1,156 @@
-# Secure GitOps demo: Node + DocumentDB on EKS
+# ------------------------------------------------ GitHub Actions -> AWS (OIDC) ---
+# No long-lived AWS keys in GitHub: the workflow assumes this role via OIDC.
 
-A sample app and a pipeline with security gates at every stage, built for an AWS test account.
+variable "github_oidc_subject" {
+  description = "Exact OIDC subject GitHub sends for pushes to main, e.g. repo:owner@123/name@456:ref:refs/heads/main. Leave empty to use repo:<github_repo>:ref:refs/heads/main."
+  type        = string
+  default     = ""
+}
 
-```
-commit -> secret scan -> SAST + SCA + IaC scan -> build -> Trivy image scan -> push to ECR
-       -> bump staging overlay (Argo CD syncs to EKS) -> DAST (OWASP ZAP)
-       -> manual approval -> bump prod overlay (Argo CD syncs) -> Falco runtime monitoring
-```
+resource "aws_iam_openid_connect_provider" "github" {
+  count = var.create_github_oidc_provider ? 1 : 0
 
-## What's in the repo
+  url             = "https://token.actions.githubusercontent.com"
+  client_id_list  = ["sts.amazonaws.com"]
+  thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
+}
 
-| Path | What it is |
-|---|---|
-| `app/backend` | Express API, talks to DocumentDB over TLS (`/api/items`, `/healthz`, `/readyz`, `/api/version`) |
-| `app/frontend` | Static UI served by Express |
-| `infra/terraform` | VPC, EKS, DocumentDB, Secrets Manager, ECR, GitHub OIDC role, IRSA roles, SNS topic |
-| `gitops/base` + `gitops/overlays/{staging,prod}` | Kustomize manifests Argo CD deploys |
-| `gitops/argocd` | Argo CD `Application` objects (one per environment) |
-| `gitops/platform` | `ClusterSecretStore` for External Secrets |
-| `infra/terraform/domain.tf` | ACM certificate for the staging and prod hostnames, validated via Cloudflare DNS |
-| `gitops/platform/external-dns-values.yaml` | ExternalDNS values: creates the Cloudflare record for each ingress hostname |
-| `security/falco-values.yaml` | Falco + falcosidekick Helm values (alerts go to SNS) |
-| `.github/workflows/ci-cd.yml` | The pipeline |
-| `.checkov.yaml` | Checkov config and the list of deliberate skips |
-| `scripts/bootstrap.sh` | One-time cluster bootstrap (Helm installs, placeholder rendering) |
+locals {
+  github_oidc_arn = var.create_github_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : "arn:aws:iam::${data.aws_caller_identity.current.account_id}:oidc-provider/token.actions.githubusercontent.com"
+}
 
-## Security gates
+data "aws_iam_policy_document" "github_trust" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
 
-| Stage | Tool | Fails the build when |
-|---|---|---|
-| Secret scan | gitleaks (full history) | any finding |
-| SAST | Semgrep (`p/nodejs`, `p/owasp-top-ten`) | any ERROR-severity finding |
-| SCA | Trivy `fs` | HIGH/CRITICAL with a fix available |
-| IaC | Checkov (Terraform, Kubernetes, Dockerfile) | any failed check not in `.checkov.yaml` |
-| Image scan | Trivy image | HIGH/CRITICAL with a fix available (runs before the push to ECR) |
-| DAST | OWASP ZAP baseline on staging | FAIL-level alerts or a scan error (warnings are reported only) |
-| Approval | GitHub environment `production` | a required reviewer has not approved |
-| Runtime | Falco -> falcosidekick -> SNS | alerts only, it does not block |
+    principals {
+      type        = "Federated"
+      identifiers = [local.github_oidc_arn]
+    }
 
-How the GitOps part works: CI never talks to the cluster. It pushes an image tagged with the git SHA, then commits that tag into `gitops/overlays/<env>/kustomization.yaml`. Argo CD watches the repo and syncs the cluster. Database credentials never touch git: External Secrets reads them from Secrets Manager.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
 
-## Prerequisites
+    # Only the main branch can push images. GitHub's newer subject format includes
+    # numeric owner and repo IDs (repo:owner@123/name@456:ref:refs/heads/main). When
+    # github_oidc_subject is set it is used as-is; otherwise the classic format is used.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = [var.github_oidc_subject != "" ? var.github_oidc_subject : "repo:${var.github_repo}:ref:refs/heads/main"]
+    }
+  }
+}
 
-AWS CLI with test-account credentials, Terraform >= 1.6, kubectl, Helm, git, and a GitHub repository for this code (private or public).
+resource "aws_iam_role" "github_ci" {
+  name               = "${var.name}-github-ci"
+  assume_role_policy = data.aws_iam_policy_document.github_trust.json
+}
 
-For the domain: a Cloudflare API token limited to your zone with **Zone -> DNS -> Edit** and **Zone -> Zone -> Read**, exported as `CLOUDFLARE_API_TOKEN`. Terraform uses it to create the certificate validation records, and the bootstrap script gives it to ExternalDNS. By default the hostnames are `staging.devopsninja.space` and `app.devopsninja.space`; change them with the `staging_hostname`, `prod_hostname` and `cloudflare_zone_name` variables.
+data "aws_iam_policy_document" "github_ci" {
+  statement {
+    sid       = "EcrLogin"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
 
-## Setup
+  statement {
+    sid = "EcrPush"
+    actions = [
+      "ecr:BatchCheckLayerAvailability",
+      "ecr:BatchGetImage", # docker push HEADs the tag's manifest before uploading
+      "ecr:CompleteLayerUpload",
+      "ecr:DescribeImages",
+      "ecr:GetDownloadUrlForLayer",
+      "ecr:InitiateLayerUpload",
+      "ecr:PutImage",
+      "ecr:UploadLayerPart",
+    ]
+    resources = [for repo in aws_ecr_repository.app : repo.arn]
+  }
+}
 
-1. **Push the code** to a new GitHub repo (do not push yet if you want to follow the order below exactly; the first push is in step 5).
+resource "aws_iam_role_policy" "github_ci" {
+  name   = "ecr-push"
+  role   = aws_iam_role.github_ci.id
+  policy = data.aws_iam_policy_document.github_ci.json
+}
 
-2. **Create the infrastructure** (about 15-20 minutes, EKS and DocumentDB are slow):
+# ------------------------------------------------------------ IRSA roles ---
 
-   ```bash
-   export CLOUDFLARE_API_TOKEN=<token>
-   cd infra/terraform
-   terraform init
-   terraform apply -var github_repo=<org>/<repo> -var alert_email=you@example.com
-   cd ../..
-   ```
+module "external_secrets_irsa" {
+  source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
+  version = "~> 5.48"
 
-   Set `-var create_github_oidc_provider=false` if the account already has a GitHub OIDC provider. `cluster_version` defaults to 1.37: confirm it is in standard support with `aws eks describe-cluster-versions --region ap-south-1` and override with `-var cluster_version=...` if not. The apply also waits for the ACM certificate to validate, which takes a few minutes after Terraform writes the Cloudflare records.
+  role_name                             = "${var.name}-external-secrets"
+  attach_external_secrets_policy        = true
+  external_secrets_secrets_manager_arns = [aws_secretsmanager_secret.docdb.arn]
 
-3. **Bootstrap the cluster**:
+  oidc_providers = {
+    main = {
+      provider_arn               = module.eks.oidc_provider_arn
+      namespace_service_accounts = ["external-secrets:external-secrets"]
+    }
+  }
+}
 
-   ```bash
-   REPO_URL=https://github.com/Kumar-Gaurav30/terrformwitheks.git GITHUB_TOKEN=<token-if-private> ./scripts/bootstrap.sh
-   ```
+module "lb_controller_irsa" {
+  source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
+  version = "~> 5.48"
 
-   It installs the AWS Load Balancer Controller, External Secrets, ExternalDNS, Argo CD and Falco, and replaces the `*_PLACEHOLDER` values in the repo (including the certificate ARN and hostnames). It then pauses and prints the GitHub settings below.
+  role_name                              = "${var.name}-lb-controller"
+  attach_load_balancer_controller_policy = true
 
-4. **GitHub settings**
-   - Variable `AWS_ROLE_ARN`: the `github_ci_role_arn` Terraform output.
-   - Environment `production` with yourself as a required reviewer (this is the approval gate).
-   - If `main` is a protected branch, allow `github-actions[bot]` to push, because the pipeline commits image tags to it.
+  oidc_providers = {
+    main = {
+      provider_arn               = module.eks.oidc_provider_arn
+      namespace_service_accounts = ["kube-system:aws-load-balancer-controller"]
+    }
+  }
+}
 
-5. **Push to `main`** and press Enter in the bootstrap script. The first pipeline run builds and scans both images, pushes them to ECR and bumps the staging overlay.
+# ---------------------------------------------------- Falco alerts -> SNS ---
 
-6. **Set `STAGING_URL`** to `https://staging.devopsninja.space` (or your `staging_hostname`) as a repository variable. The `deploy-staging` job polls `/api/version` on that URL and DAST scans it. ExternalDNS creates the Cloudflare record a minute or two after the staging ALB is provisioned, so the first run may time out waiting: re-run the workflow once the record resolves (`kubectl -n external-dns logs deploy/external-dns` shows what it created).
+resource "aws_sns_topic" "falco_alerts" {
+  name              = "${var.name}-falco-alerts"
+  kms_master_key_id = "alias/aws/sns"
+}
 
-7. **Try it**: open `https://staging.devopsninja.space` and `https://app.devopsninja.space`, add an item, then change something in `app/` and push to watch it flow through every gate.
+resource "aws_sns_topic_subscription" "falco_email" {
+  count = var.alert_email == "" ? 0 : 1
 
-## Things to know
+  topic_arn = aws_sns_topic.falco_alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
 
-- **Staging and prod share one cluster and one DocumentDB cluster** (separate namespaces and databases `appdb_staging` / `appdb_prod`). That is a test-account shortcut. Use separate clusters or accounts for real environments.
-- **DNS records are DNS-only (grey cloud) in Cloudflare.** Proxying through Cloudflare would put its bot checks in front of the ZAP scan and hide the ALB. The ALB terminates TLS with the ACM certificate and redirects HTTP to HTTPS.
-- **ExternalDNS runs with `policy: upsert-only`**, so it never deletes records. Remove the leftover `staging` and `app` records in Cloudflare yourself after teardown (Terraform removes only the certificate validation records).
-- **Terraform state is local** and contains the DocumentDB password. Use an encrypted S3 backend beyond a test.
-- **The skips in `.checkov.yaml`** (customer-managed KMS keys, secret rotation, image digests and so on) are deliberate test-account trade-offs, each with a comment.
-- **Network policy** in `gitops/base/networkpolicy.yaml` hardcodes the VPC CIDR `10.20.0.0/16` from `main.tf`. Change both together.
-- **Pin the GitHub Actions** to commit SHAs before using this in a real repo.
-- **Expect noise on real code.** If you adapt this to an existing app, start with the Trivy and Semgrep gates on CRITICAL/ERROR only, then tighten.
+resource "aws_iam_policy" "falco_sns" {
+  name = "${var.name}-falcosidekick-sns"
 
-## Cost and teardown
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["sns:Publish"]
+      Resource = aws_sns_topic.falco_alerts.arn
+    }]
+  })
+}
 
-Fixed costs while it runs: the EKS control plane, two EC2 nodes, one NAT gateway, one DocumentDB instance and two ALBs. ACM certificates are free. Check current Mumbai prices in the AWS Pricing Calculator, and destroy it when you are done.
+module "falcosidekick_irsa" {
+  source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
+  version = "~> 5.48"
 
-Delete the ALBs before Terraform, otherwise VPC deletion hangs on the load balancer ENIs:
+  role_name        = "${var.name}-falcosidekick"
+  role_policy_arns = { sns = aws_iam_policy.falco_sns.arn }
 
-```bash
-kubectl delete -f gitops/argocd/          # removes both apps and their ingresses/ALBs
-helm uninstall falco -n falco
-helm uninstall external-dns -n external-dns
-cd infra/terraform && terraform destroy -var github_repo=<org>/<repo>
-```
+  oidc_providers = {
+    main = {
+      provider_arn               = module.eks.oidc_provider_arn
+      namespace_service_accounts = ["falco:falco-falcosidekick"]
+    }
+  }
+}
