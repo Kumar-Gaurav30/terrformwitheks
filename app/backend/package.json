@@ -9,11 +9,11 @@
     "test": "node --check server.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19"
   },
   "dependencies": {
     "express": "^4.21.2",
     "helmet": "^8.0.0",
-    "mongodb": "^6.12.0"
+    "mongodb": "^7.10.1"
   }
 }
